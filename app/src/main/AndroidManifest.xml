@@ -9,13 +9,6 @@
     <!-- Required by the Car App Library to use map templates (PlaceListMapTemplate). -->
     <uses-permission android:name="androidx.car.app.MAP_TEMPLATES" />
 
-    <!-- Declares the app is usable in cars but does not require automotive hardware. -->
-    <uses-feature
-        android:name="android.hardware.type.automotive"
-        android:required="false" />
-    <uses-feature
-        android:name="android.software.car.templates_host"
-        android:required="false" />
 
     <application
         android:allowBackup="true"

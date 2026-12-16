@@ -1,4 +1,8 @@
+import java.io.File
 import java.io.FileInputStream
+import java.security.KeyStore
+import java.security.cert.X509Certificate
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -7,59 +11,300 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
-// Release signing credentials are read, in order of precedence, from:
-//   1. keystore.properties in the project root (gitignored)
-//   2. environment variables (useful for CI)
-// If none are configured, the release build falls back to the debug key so the
-// project still builds for anyone without the release keystore.
-val keystorePropsFile = rootProject.file("keystore.properties")
+// Release signing credentials are read from:
+//   1. keystore.properties / signing.properties / release.properties / local.properties
+//   2. Gradle project properties (-P... / gradle.properties)
+//   3. JVM system properties (-D...)
+//   4. environment variables (CI / publishing)
+// Never fall back to the debug keystore for release builds, as Google Play
+// rejects bundles signed with a debug certificate.
 val keystoreProps = Properties().apply {
-    if (keystorePropsFile.exists()) {
-        FileInputStream(keystorePropsFile).use { load(it) }
+    listOf("keystore.properties", "signing.properties", "release.properties", "local.properties").forEach { name ->
+        val f = rootProject.file(name)
+        if (f.exists()) {
+            FileInputStream(f).use { load(it) }
+        }
     }
 }
 
-fun signingValue(propKey: String, envKey: String): String? =
-    (keystoreProps.getProperty(propKey) ?: System.getenv(envKey))?.takeIf { it.isNotBlank() }
+val allCandidateProps: LinkedHashMap<String, String> = linkedMapOf<String, String>().apply {
+    keystoreProps.stringPropertyNames().forEach { k ->
+        keystoreProps.getProperty(k)?.let { put(k, it) }
+    }
+    gradle.startParameter.projectProperties.forEach { (k, v) ->
+        putIfAbsent(k, v)
+    }
+    System.getProperties().stringPropertyNames().forEach { k ->
+        System.getProperty(k)?.let { putIfAbsent(k, it) }
+    }
+    System.getenv().forEach { (k, v) ->
+        putIfAbsent(k, v)
+    }
+}
 
-val releaseStoreFilePath = signingValue("storeFile", "RELEASE_STORE_FILE")
-val hasReleaseSigning = releaseStoreFilePath != null
+fun signingValue(allowBlankPassword: Boolean = false, vararg keys: String): String? {
+    fun valid(v: String?): String? =
+        v?.takeIf { if (allowBlankPassword) it.isNotEmpty() else it.isNotBlank() }
+
+    for (key in keys) {
+        valid(keystoreProps.getProperty(key))?.let { return it }
+        valid(project.findProperty(key)?.toString())?.let { return it }
+        valid(System.getProperty(key))?.let { return it }
+        valid(System.getenv(key))?.let { return it }
+    }
+    return null
+}
+
+fun findCandidateProp(predicate: (String) -> Boolean): String? =
+    allCandidateProps.entries.firstOrNull { (k, v) ->
+        v.isNotEmpty() && !k.uppercase().contains("DEBUG") && predicate(k.uppercase())
+    }?.value
+
+fun resolveStoreFile(rawPath: String): File {
+    var path = rawPath.trim().trim('"', '\'')
+    if (path.startsWith("~/")) {
+        val home = System.getProperty("user.home").orEmpty()
+        if (home.isNotEmpty()) {
+            path = home + path.removePrefix("~")
+        }
+    }
+    val direct = File(path)
+    if (direct.isAbsolute) return direct
+    val fromRoot = rootProject.file(path)
+    if (fromRoot.exists()) return fromRoot
+    val fromModule = file(path)
+    if (fromModule.exists()) return fromModule
+    return fromRoot
+}
+
+val releaseStoreFilePath = signingValue(
+    false,
+    "storeFile",
+    "keystoreFile",
+    "keystorePath",
+    "releaseStoreFile",
+    "releaseKeystoreFile",
+    "releaseKeystorePath",
+    "RELEASE_STORE_FILE",
+    "RELEASE_KEYSTORE_FILE",
+    "RELEASE_KEYSTORE_PATH",
+    "RELEASE_KEYSTORE",
+    "KEYSTORE_FILE",
+    "KEYSTORE_PATH",
+    "KEYSTORE",
+    "STORE_FILE",
+    "STORE_PATH",
+    "ANDROID_KEYSTORE_FILE",
+    "ANDROID_KEYSTORE_PATH",
+    "ANDROID_STORE_FILE",
+    "SIGNING_KEYSTORE_FILE",
+    "SIGNING_KEYSTORE_PATH",
+    "SIGNING_STORE_FILE",
+    "UPLOAD_KEYSTORE_FILE",
+    "UPLOAD_KEYSTORE_PATH",
+    "UPLOAD_STORE_FILE",
+    "PLAY_KEYSTORE_FILE",
+    "PLAY_KEYSTORE_PATH",
+) ?: allCandidateProps.entries.firstOrNull { (k, v) ->
+    val u = k.uppercase()
+    v.isNotBlank() &&
+        !u.contains("DEBUG") &&
+        !u.contains("PASS") &&
+        !u.contains("PWD") &&
+        !u.contains("ALIAS") &&
+        !u.contains("BASE64") &&
+        (u.contains("KEYSTORE") || u.contains("STORE_FILE") || u.contains("KEY_STORE")) &&
+        resolveStoreFile(v).isFile
+}?.value
+
+fun decodeBase64KeystoreIfPresent(): File? {
+    val base64Content = listOf(
+        rootProject.file("release.keystore.base64"),
+        rootProject.file("upload.keystore.base64"),
+        file("release.keystore.base64"),
+    ).firstOrNull { it.isFile }?.readText()
+        ?: findCandidateProp { u ->
+            (u.contains("KEYSTORE") || u.contains("UPLOAD_KEY")) && u.contains("BASE64")
+        }
+    if (base64Content.isNullOrBlank()) return null
+    val outFile = layout.buildDirectory.file("tmp/release.keystore").get().asFile
+    return runCatching {
+        val bytes = Base64.getMimeDecoder().decode(base64Content.trim())
+        outFile.parentFile.mkdirs()
+        outFile.writeBytes(bytes)
+        outFile
+    }.getOrNull()
+}
+
+val resolvedReleaseStoreFile: File? = releaseStoreFilePath?.let(::resolveStoreFile)?.takeIf { it.isFile }
+    ?: listOf(
+        rootProject.file("release.keystore"),
+        rootProject.file("release.jks"),
+        rootProject.file("upload.keystore"),
+        rootProject.file("upload-keystore.jks"),
+        rootProject.file("upload.jks"),
+        rootProject.file("keystore.jks"),
+        rootProject.file("keystore.keystore"),
+        rootProject.file("signing.keystore"),
+        file("release.keystore"),
+        file("upload.keystore"),
+    ).firstOrNull { it.isFile }
+    ?: listOf(rootDir, projectDir).flatMap { dir ->
+        dir.listFiles()?.toList().orEmpty()
+    }.firstOrNull { f ->
+        f.isFile &&
+            !f.name.lowercase().contains("debug") &&
+            (f.name.endsWith(".keystore") || f.name.endsWith(".jks"))
+    }
+    ?: decodeBase64KeystoreIfPresent()
+
+fun inspectKeystore(storeFile: File, password: String): Pair<String, Boolean>? = runCatching {
+    val ks = KeyStore.getInstance(storeFile, password.toCharArray())
+    val alias = ks.aliases().toList().firstOrNull { ks.isKeyEntry(it) } ?: return@runCatching null
+    val cert = ks.getCertificate(alias) as? X509Certificate
+    val isDebugCert = cert?.subjectX500Principal?.name?.contains("Android Debug", ignoreCase = true) == true
+    alias to isDebugCert
+}.getOrNull()
+
+val explicitStorePassword = signingValue(
+    true,
+    "storePassword",
+    "keystorePassword",
+    "releaseStorePassword",
+    "releaseKeystorePassword",
+    "RELEASE_STORE_PASSWORD",
+    "RELEASE_KEYSTORE_PASSWORD",
+    "RELEASE_STORE_PASS",
+    "RELEASE_KEYSTORE_PASS",
+    "RELEASE_PASSWORD",
+    "KEYSTORE_PASSWORD",
+    "KEYSTORE_PASS",
+    "KEYSTORE_PWD",
+    "KEYSTORE_STORE_PASSWORD",
+    "STORE_PASSWORD",
+    "STORE_PASS",
+    "STORE_PWD",
+    "KEY_STORE_PASSWORD",
+    "ANDROID_KEYSTORE_PASSWORD",
+    "ANDROID_STORE_PASSWORD",
+    "SIGNING_KEYSTORE_PASSWORD",
+    "SIGNING_STORE_PASSWORD",
+    "UPLOAD_KEYSTORE_PASSWORD",
+    "UPLOAD_STORE_PASSWORD",
+    "PLAY_KEYSTORE_PASSWORD",
+) ?: findCandidateProp { u ->
+    (u.contains("STORE") || u.contains("KEYSTORE") || u.contains("SIGNING") || u.contains("UPLOAD")) &&
+        (u.contains("PASSWORD") || u.contains("PASS") || u.contains("PWD")) &&
+        !u.contains("KEY_PASS")
+} ?: findCandidateProp { u ->
+    (u.contains("RELEASE") || u.contains("KEYSTORE")) &&
+        (u.contains("PASSWORD") || u.contains("PASS") || u.contains("PWD"))
+}
+
+val releaseStorePassword: String? = explicitStorePassword
+    ?: resolvedReleaseStoreFile?.let { f ->
+        listOf("android", "").firstOrNull { pwd ->
+            val info = inspectKeystore(f, pwd)
+            info != null && !info.second
+        }
+    }
+
+val inspectedKeystore: Pair<String, Boolean>? =
+    if (resolvedReleaseStoreFile != null && releaseStorePassword != null) {
+        inspectKeystore(resolvedReleaseStoreFile, releaseStorePassword)
+    } else {
+        null
+    }
+
+val releaseKeyAlias: String? = signingValue(
+    false,
+    "keyAlias",
+    "alias",
+    "releaseKeyAlias",
+    "keystoreAlias",
+    "RELEASE_KEY_ALIAS",
+    "RELEASE_KEYSTORE_ALIAS",
+    "RELEASE_KEYSTORE_KEY_ALIAS",
+    "RELEASE_STORE_ALIAS",
+    "RELEASE_ALIAS",
+    "KEY_ALIAS",
+    "KEYSTORE_ALIAS",
+    "KEYSTORE_KEY_ALIAS",
+    "ALIAS",
+    "ANDROID_KEY_ALIAS",
+    "ANDROID_KEYSTORE_ALIAS",
+    "ANDROID_KEYSTORE_KEY_ALIAS",
+    "SIGNING_KEY_ALIAS",
+    "UPLOAD_KEY_ALIAS",
+    "PLAY_KEY_ALIAS",
+) ?: findCandidateProp { u ->
+    u.contains("ALIAS") || u.contains("KEY_NAME")
+} ?: inspectedKeystore?.first
+
+val releaseKeyPassword: String? = signingValue(
+    true,
+    "keyPassword",
+    "releaseKeyPassword",
+    "RELEASE_KEY_PASSWORD",
+    "RELEASE_KEY_PASS",
+    "RELEASE_KEY_PWD",
+    "RELEASE_KEYSTORE_KEY_PASSWORD",
+    "KEY_PASSWORD",
+    "KEY_PASS",
+    "KEY_PWD",
+    "KEYSTORE_KEY_PASSWORD",
+    "ANDROID_KEY_PASSWORD",
+    "ANDROID_KEYSTORE_KEY_PASSWORD",
+    "SIGNING_KEY_PASSWORD",
+    "UPLOAD_KEY_PASSWORD",
+    "PLAY_KEY_PASSWORD",
+) ?: findCandidateProp { u ->
+    u.contains("KEY") && !u.contains("STORE") && (u.contains("PASSWORD") || u.contains("PASS") || u.contains("PWD"))
+} ?: releaseStorePassword
+
+val hasReleaseSigning = resolvedReleaseStoreFile != null &&
+    releaseStorePassword != null &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    releaseKeyPassword != null &&
+    inspectedKeystore?.second != true
 
 android {
     namespace = "com.owntracks.auto"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.owntracks.auto"
-        minSdk = 23
-        targetSdk = 34
+        minSdk = 24
+        targetSdk = 36
         versionCode = 3
         versionName = "0.0.3"
     }
 
     signingConfigs {
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (hasReleaseSigning) {
-            create("release") {
-                // Resolve relative to the project root (an absolute path is
-                // kept as-is), so storeFile may be given either way.
-                storeFile = rootProject.file(releaseStoreFilePath!!)
-                storePassword = signingValue("storePassword", "RELEASE_STORE_PASSWORD")
-                keyAlias = signingValue("keyAlias", "RELEASE_KEY_ALIAS")
-                keyPassword = signingValue("keyPassword", "RELEASE_KEY_PASSWORD")
+            maybeCreate("release").apply {
+                storeFile = resolvedReleaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debugConfig")
+        }
         release {
             isMinifyEnabled = false
-            // Use the release keystore when configured (see keystore.properties),
-            // otherwise fall back to the debug key. Android Auto rejects debuggable
-            // sideloaded template apps, so the release build is signed either way.
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
